@@ -175,7 +175,54 @@ def faces_for_asset(api_root: str, asset: dict[str, Any], person_id: str, api_ke
     ]
 
 
-def crop_face(api_root: str, asset: dict[str, Any], face: dict[str, Any], api_key: str) -> Image.Image:
+CROP_MODES = ("face", "context", "full")
+
+
+def face_box_in_image(
+    image: Image.Image, asset: dict[str, Any], face: dict[str, Any]
+) -> tuple[int, int, int, int]:
+    """Scale Immich's face rectangle to the decoded image and clamp it to its bounds."""
+    image_width = int(face.get("imageWidth") or asset.get("width") or image.width)
+    image_height = int(face.get("imageHeight") or asset.get("height") or image.height)
+    sx, sy = image.width / image_width, image.height / image_height
+    left = round(int(face["boundingBoxX1"]) * sx)
+    top = round(int(face["boundingBoxY1"]) * sy)
+    right = round(int(face["boundingBoxX2"]) * sx)
+    bottom = round(int(face["boundingBoxY2"]) * sy)
+    left, top = max(0, left), max(0, top)
+    right, bottom = min(image.width, right), min(image.height, bottom)
+    if right <= left or bottom <= top:
+        raise ValueError("Immich returned an empty face rectangle")
+    return left, top, right, bottom
+
+
+def face_center(asset: dict[str, Any], face: dict[str, Any]) -> tuple[float, float]:
+    """Face center as fractions (0..1) of the image width and height."""
+    image_width = float(face.get("imageWidth") or asset.get("width") or 0)
+    image_height = float(face.get("imageHeight") or asset.get("height") or 0)
+    if image_width <= 0 or image_height <= 0:
+        return 0.5, 0.5
+    cx = (float(face["boundingBoxX1"]) + float(face["boundingBoxX2"])) / 2 / image_width
+    cy = (float(face["boundingBoxY1"]) + float(face["boundingBoxY2"])) / 2 / image_height
+    return min(1.0, max(0.0, cx)), min(1.0, max(0.0, cy))
+
+
+def context_square(
+    box: tuple[int, int, int, int], width: int, height: int, factor: float
+) -> tuple[int, int, int, int]:
+    """Square of side factor x face size, centered on the face, shifted to stay inside the image."""
+    left, top, right, bottom = box
+    side = round(max(right - left, bottom - top) * factor)
+    side = max(1, min(side, width, height))
+    cx, cy = (left + right) / 2, (top + bottom) / 2
+    x0 = round(cx - side / 2)
+    y0 = round(cy - side / 2)
+    x0 = min(max(0, x0), width - side)
+    y0 = min(max(0, y0), height - side)
+    return x0, y0, x0 + side, y0 + side
+
+
+def download_preview(api_root: str, asset: dict[str, Any], api_key: str) -> Image.Image:
     thumb_url = f"{api_root}/assets/{asset['id']}/thumbnail"
     response = session_for_thread(api_key).get(
         thumb_url, params={"size": "preview", "edited": "true"}, timeout=90
@@ -186,26 +233,37 @@ def crop_face(api_root: str, asset: dict[str, Any], face: dict[str, Any], api_ke
         )
     response.raise_for_status()
     with Image.open(BytesIO(response.content)) as source:
-        image = ImageOps.exif_transpose(source).convert("RGB")
-        image_width = int(face.get("imageWidth") or asset.get("width") or image.width)
-        image_height = int(face.get("imageHeight") or asset.get("height") or image.height)
-        sx, sy = image.width / image_width, image.height / image_height
-        left = round(int(face["boundingBoxX1"]) * sx)
-        top = round(int(face["boundingBoxY1"]) * sy)
-        right = round(int(face["boundingBoxX2"]) * sx)
-        bottom = round(int(face["boundingBoxY2"]) * sy)
-        left, top = max(0, left), max(0, top)
-        right, bottom = min(image.width, right), min(image.height, bottom)
-        if right <= left or bottom <= top:
-            raise ValueError("Immich returned an empty face rectangle")
-        return image.crop((left, top, right, bottom)).copy()
+        return ImageOps.exif_transpose(source).convert("RGB")
+
+
+def crop_asset(
+    api_root: str, asset: dict[str, Any], face: dict[str, Any], api_key: str,
+    crop_mode: str, context_factor: float, max_source_size: int,
+) -> Image.Image:
+    """Return the face crop, a face-centered square, or the whole photo."""
+    if crop_mode == "face":
+        return crop_face(api_root, asset, face, api_key)
+    image = download_preview(api_root, asset, api_key)
+    if crop_mode == "context":
+        box = face_box_in_image(image, asset, face)
+        image = image.crop(context_square(box, image.width, image.height, context_factor))
+    # Full previews are ~1440 px; keeping thousands of them in memory is costly
+    # and tiles are much smaller, so downscale once here (and in the cache).
+    image.thumbnail((max_source_size, max_source_size), Image.Resampling.LANCZOS)
+    return image.copy()
+
+
+def crop_face(api_root: str, asset: dict[str, Any], face: dict[str, Any], api_key: str) -> Image.Image:
+    image = download_preview(api_root, asset, api_key)
+    return image.crop(face_box_in_image(image, asset, face)).copy()
 
 
 def crop_cache_path(
     cache_directory: Path, api_root: str, person_id: str,
     asset: dict[str, Any], face: dict[str, Any],
+    crop_mode: str = "face", context_factor: float = 0.0, max_source_size: int = 0,
 ) -> Path:
-    identity = {
+    identity: dict[str, Any] = {
         "server": api_root.rstrip("/"),
         "person_id": person_id,
         "asset_id": asset.get("id"),
@@ -218,6 +276,12 @@ def crop_cache_path(
             face.get("imageWidth"), face.get("imageHeight"),
         ],
     }
+    # Face-mode keys stay identical to upstream so existing caches remain valid.
+    if crop_mode != "face":
+        identity["crop_mode"] = crop_mode
+        identity["max_source_size"] = max_source_size
+        if crop_mode == "context":
+            identity["context_factor"] = context_factor
     digest = hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -227,23 +291,50 @@ def crop_cache_path(
 def cached_or_fetch_crop(
     api_root: str, person_id: str, asset: dict[str, Any], face: dict[str, Any],
     api_key: str, cache_directory: Path, force_fetch: bool,
+    crop_mode: str = "face", context_factor: float = 3.0, max_source_size: int = 600,
 ) -> tuple[Image.Image, bool]:
-    """Load a cached face crop or fetch it and update the local cache."""
-    cache_path = crop_cache_path(cache_directory, api_root, person_id, asset, face)
+    """Load a cached crop or fetch it and update the local cache.
+
+    In full-photo mode the face center is stored in ``crop.info["focus"]`` so
+    square tiles can be cut around the person instead of the photo center.
+    """
+    cache_path = crop_cache_path(
+        cache_directory, api_root, person_id, asset, face,
+        crop_mode, context_factor, max_source_size,
+    )
+    crop: Image.Image | None = None
+    was_cached = False
     if cache_path.is_file() and not force_fetch:
         try:
             with Image.open(cache_path) as cached:
-                return ImageOps.exif_transpose(cached).convert("RGB").copy(), True
+                crop = ImageOps.exif_transpose(cached).convert("RGB").copy()
+                was_cached = True
         except Exception:
             # A truncated or unsupported cache entry is refreshed from Immich.
-            pass
+            crop = None
 
-    crop = crop_face(api_root, asset, face, api_key)
-    cache_directory.mkdir(parents=True, exist_ok=True)
-    temporary_path = cache_path.with_name(f"{cache_path.stem}.{threading.get_ident()}.tmp.jpg")
-    crop.save(temporary_path, format="JPEG", quality=95, optimize=True)
-    temporary_path.replace(cache_path)
-    return crop, False
+    if crop is None:
+        crop = crop_asset(
+            api_root, asset, face, api_key, crop_mode, context_factor, max_source_size
+        )
+        cache_directory.mkdir(parents=True, exist_ok=True)
+        temporary_path = cache_path.with_name(f"{cache_path.stem}.{threading.get_ident()}.tmp.jpg")
+        crop.save(temporary_path, format="JPEG", quality=95)
+        temporary_path.replace(cache_path)
+    if crop_mode == "full":
+        crop.info["focus"] = face_center(asset, face)
+    return crop, was_cached
+
+
+def square_tile(crop: Image.Image, size: int) -> Image.Image:
+    """Cover-fit a crop to a square tile, centered on the face when known."""
+    fx, fy = crop.info.get("focus", (0.5, 0.5))
+    side = min(crop.width, crop.height)
+    # Center the square on the focus point, shifted to stay inside the photo.
+    x0 = min(max(0, round(fx * crop.width - side / 2)), crop.width - side)
+    y0 = min(max(0, round(fy * crop.height - side / 2)), crop.height - side)
+    square = crop.convert("RGB").crop((x0, y0, x0 + side, y0 + side))
+    return square.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def label_for(asset: dict[str, Any], index: int, include_metadata: bool) -> str:
@@ -341,7 +432,7 @@ def validate_sheet_dimensions(
 
 def build_sheet(
     crops: list[tuple[Image.Image, str]], output: Path, columns: int, tile: int,
-    spacing: int, include_metadata: bool,
+    spacing: int, include_metadata: bool, fill_tiles: bool = False,
 ) -> None:
     if not crops:
         raise RuntimeError("No face crops were found for that person.")
@@ -359,7 +450,10 @@ def build_sheet(
     for index, (crop, label) in enumerate(crops):
         x = (index % columns) * (tile + spacing)
         y = (index // columns) * (cell_height + spacing)
-        fitted = ImageOps.contain(crop, (tile - 8, tile - 8), Image.Resampling.LANCZOS)
+        if fill_tiles:
+            fitted = square_tile(crop, tile)
+        else:
+            fitted = ImageOps.contain(crop, (tile - 8, tile - 8), Image.Resampling.LANCZOS)
         sheet.paste(fitted, (x + (tile - fitted.width) // 2, y + (tile - fitted.height) // 2))
         if include_metadata:
             draw.multiline_text((x + 2, y + tile), label[:90], fill="white", font=font, spacing=1)
@@ -494,7 +588,7 @@ def build_photomosaic(
     tiles: list[Image.Image] = []
     colors: list[tuple[int, int, int]] = []
     for crop, _label in crops:
-        tile = ImageOps.fit(crop.convert("RGB"), (face_size, face_size), Image.Resampling.LANCZOS)
+        tile = square_tile(crop, face_size)
         tiles.append(tile)
         colors.append(tile.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)))
 
@@ -624,6 +718,26 @@ def main() -> int:
         "--max-faces", type=int, default=None,
         help="Maximum face crops to include; by default include all faces found",
     )
+    parser.add_argument(
+        "--crop", choices=CROP_MODES, default="face",
+        help=(
+            "What each tile shows: 'face' = Immich's face rectangle (default); "
+            "'context' = a square centered on the face, --context-factor times the face size; "
+            "'full' = the whole photo, one tile per photo (square tiles are cut around the face)"
+        ),
+    )
+    parser.add_argument(
+        "--context-factor", type=float, default=3.0, metavar="K",
+        help="With --crop context: square side as a multiple of the face size (default: 3.0)",
+    )
+    parser.add_argument(
+        "--max-source-size", type=int, default=600, metavar="PIXELS",
+        help="With --crop context/full: downscale each photo to at most this size, to limit memory (default: 600)",
+    )
+    parser.add_argument(
+        "--fill-tiles", action="store_true",
+        help="Contact sheet: fill each square cell (cover-fit around the face) instead of letterboxing",
+    )
     parser.add_argument("--workers", type=int, default=6, help="Concurrent Immich requests (default: 6)")
     if sys.argv[1:] == ["help"]:
         parser.print_help()
@@ -643,6 +757,12 @@ def main() -> int:
         parser.error("--photomosaic-tile-size can only be used with --mode photomosaic")
     if args.photomosaic_tile_size is not None and args.photomosaic_tile_size < 1:
         parser.error("photomosaic-tile-size must be at least 1 pixel")
+    if args.context_factor < 1:
+        parser.error("context-factor must be at least 1")
+    if args.max_source_size < 32:
+        parser.error("max-source-size must be at least 32")
+    if args.mode != "contact-sheet" and args.fill_tiles:
+        parser.error("--fill-tiles can only be used with --mode contact-sheet")
     if args.mode != "contact-sheet" and args.include_metadata:
         parser.error("--include-metadata can only be used with --mode contact-sheet")
 
@@ -701,6 +821,12 @@ def main() -> int:
         print(f"  Faces per row: {args.columns}", flush=True)
         print(f"  Face size: {args.tile_size} x {args.tile_size} pixels", flush=True)
     print(f"  Space between faces: {args.face_spacing} pixels", flush=True)
+    crop_description = {
+        "face": "face rectangle",
+        "context": f"square around the face ({args.context_factor:g}x face size)",
+        "full": "whole photo (one per asset)",
+    }[args.crop]
+    print(f"  Tile content: {crop_description}", flush=True)
     print(f"  Maximum faces: {args.max_faces if args.max_faces is not None else 'all'}", flush=True)
     print(
         "  Crop cache: "
@@ -751,11 +877,15 @@ def main() -> int:
 
         def process(asset: dict[str, Any]) -> list[tuple[Image.Image, bool, str]]:
             faces = faces_for_asset(api_root, asset, person_id, api_key)
+            if args.crop == "full":
+                # One tile per photo, even if the person was detected twice in it.
+                faces = faces[:1]
             return [
                 (
                     *cached_or_fetch_crop(
                         api_root, person_id, asset, face, api_key,
                         cache_directory, args.force_fetch,
+                        args.crop, args.context_factor, args.max_source_size,
                     ),
                     label_for(asset, len(faces), args.include_metadata),
                 )
@@ -820,7 +950,7 @@ def main() -> int:
         if args.mode == "contact-sheet":
             build_sheet(
                 crops, output, args.columns, args.tile_size,
-                args.face_spacing, args.include_metadata,
+                args.face_spacing, args.include_metadata, args.fill_tiles,
             )
         elif args.mode == "collage":
             build_collage(crops, output, args.columns, args.tile_size, args.face_spacing)

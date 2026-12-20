@@ -57,6 +57,28 @@ Numbered crops saved by older versions do not record which [Immich](https://immi
 In collage mode, the script preserves each crop's proportions and uses the configured face size, faces per row, and spacing. In photomosaic mode, provide a target image with `--photomosaic-image PATH`; the script fills the target with square face tiles selected by average color. The target image is only read and is not modified. Set tile size with `--photomosaic-tile-size`. If you omit it, the script calculates the smallest size that keeps the target's tile count within the number of available face crops, then prompts you to accept it or enter another size. Smaller tiles create more detail and may repeat face crops.
 Choose one output mode with `--mode`: `contact-sheet` (the default), `collage`, or `photomosaic`. Each run writes only the selected output to `--output`. A photomosaic also requires `--photomosaic-image PATH` for its target image. The script checks contact-sheet dimensions before downloading face previews and before writing. If the sheet would exceed Pillow's 65,500-pixel limit, it suggests settings calculated from the actual number of face crops, including the resulting dimensions.
 
+## Tile content: face, context, or full photo
+
+By default each tile is Immich's face rectangle. Use `--crop` to change what each tile shows, in every output mode:
+
+- `--crop face` (default): the face rectangle, as before. Existing caches are reused.
+- `--crop context`: a square centered on the face, `--context-factor` times the face size (default `3.0`). The square is shifted to stay inside the photo, so faces near an edge are off-center.
+- `--crop full`: the whole photo, one tile per photo even if the person was detected twice in it. When a square tile is needed (photomosaic, or contact sheet with `--fill-tiles`), the square is cut around the face rather than the photo center.
+
+With `context` and `full`, each preview is downscaled to `--max-source-size` pixels (default `600`) before it is kept in memory and cached, since full previews are about 1440 px and a run may load thousands of them. The cache key includes the crop mode, context factor and source size, so changing them fetches new previews.
+
+`--fill-tiles` (contact sheet only) fills each square cell instead of letterboxing the image inside it. In collage mode, full photos keep their proportions.
+
+```sh
+# Photomosaic from whole photos
+python3 immich_face_sheet.py --base-url "http://<server>:2283" --person-name "John" \
+  --mode photomosaic --photomosaic-image target.jpg --crop full
+
+# Collage with some context around each face
+python3 immich_face_sheet.py --base-url "http://<server>:2283" --person-name "John" \
+  --mode collage --crop context --context-factor 4
+```
+
 To list all options, run either:
 
 ```sh
